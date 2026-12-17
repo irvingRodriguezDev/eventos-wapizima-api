@@ -7,9 +7,16 @@ const {
   sequelize,
 } = require("../models");
 const stripe = require("stripe")(process.env.STRIPE_SECRET_KEY);
-const { sendTicketsEmail } = require("../services/emailService");
+const {
+  sendTicketsEmail,
+  sendDepositConfirmationEmail,
+} = require("../services/emailService");
 const { Op } = require("sequelize");
+const roundMoney = (value) => Number((Number(value) || 0).toFixed(2));
+
 const handleStripeWebhook = async (req, res) => {
+  let shouldSendTicketsEmail = false;
+  let shouldSendDepositEmail = false;
   const sig = req.headers["stripe-signature"];
   const endpointSecret = process.env.STRIPE_WEBHOOK_SECRET_PAYMENTS;
 
@@ -33,32 +40,29 @@ const handleStripeWebhook = async (req, res) => {
         .json({ received: false, message: "Missing orderId" });
     }
 
-    // --- IDEMPOTENCIA NIVEL EVENTO DE STRIPE (Opcional pero recomendado) ---
-    // Si guardas los eventos procesados en una tabla auxiliar, puedes frenar aquí antes de abrir transacción.
-
     const transaction = await sequelize.transaction();
 
     try {
-      // 1. Validar si este session.id o payment_intent ya fue registrado en Payments
+      // 1. Validar si este payment_intent ya fue registrado en Payments
       const existingPayment = await Payment.findOne({
         where: {
           stripePaymentIntentId: session.payment_intent,
         },
-        transaction, // ¡Importante incluir la transacción aquí!
+        transaction,
       });
 
       if (existingPayment) {
         console.log(
           "⚠️ El pago ya había sido registrado anteriormente. Ignorando webhook duplicado.",
         );
-        await transaction.rollback(); // <-- EVITA LA FUGA DE CONEXIÓN
+        await transaction.rollback();
         return res.status(200).json({
           received: true,
           message: "Pago ya registrado anteriormente",
         });
       }
 
-      // Buscar la orden incluyendo modelos necesarios
+      // 2. Buscar la orden incluyendo modelos necesarios
       const order = await Order.findByPk(orderId, {
         include: [
           { model: Event, as: "event" },
@@ -75,15 +79,18 @@ const handleStripeWebhook = async (req, res) => {
           .json({ received: false, message: "Order not found" });
       }
 
-      // Evitar doble procesamiento si la orden ya está completa y llega un reintento FULL
-      if (order.status === "completed" && paymentType === "FULL") {
+      // Evitar doble procesamiento si la orden ya está completa
+      if (order.status === "completed") {
         await transaction.rollback();
         return res
           .status(200)
           .json({ received: true, message: "Order already processed" });
       }
 
-      let shouldSendEmail = false;
+      const amountFromStripe = roundMoney(
+        (Number(session.amount_total) || 0) / 100,
+      );
+      const orderTotal = roundMoney(order.totalAmount);
 
       // -------------------------------------------------------------
       // CASO A: PAGO DE CONTADO (FULL)
@@ -91,7 +98,7 @@ const handleStripeWebhook = async (req, res) => {
       if (paymentType === "FULL") {
         order.status = "completed";
         order.stripePaymentIntentId = session.payment_intent;
-        order.totalPaid = order.totalAmount;
+        order.totalPaid = orderTotal;
         order.balancePending = 0;
         await order.save({ transaction });
 
@@ -103,7 +110,7 @@ const handleStripeWebhook = async (req, res) => {
         await Payment.create(
           {
             orderId: order.id,
-            amount: order.totalAmount,
+            amount: amountFromStripe || orderTotal,
             paymentMethod: "stripe",
             stripeSessionId: session.id,
             stripePaymentIntentId: session.payment_intent,
@@ -112,18 +119,16 @@ const handleStripeWebhook = async (req, res) => {
           { transaction },
         );
 
-        shouldSendEmail = true;
+        shouldSendTicketsEmail = true;
       }
       // -------------------------------------------------------------
       // CASO B: PRIMER PAGO / ENGANCHE DE PLAN DE PAGOS (PLAN)
       // -------------------------------------------------------------
       else if (paymentType === "PLAN") {
-        const amountPaidNow = parseFloat(session.amount_total) / 100;
-
         await Payment.create(
           {
             orderId: order.id,
-            amount: amountPaidNow,
+            amount: amountFromStripe,
             paymentMethod: "stripe",
             stripeSessionId: session.id,
             stripePaymentIntentId: session.payment_intent,
@@ -132,15 +137,18 @@ const handleStripeWebhook = async (req, res) => {
           { transaction },
         );
 
-        const newTotalPaid = parseFloat(order.totalPaid || 0) + amountPaidNow;
-        const newBalancePending = Math.max(
-          0,
-          parseFloat(order.totalAmount) - newTotalPaid,
+        const existingPaid = roundMoney(order.totalPaid);
+        const newTotalPaid = roundMoney(
+          existingPaid > 0 ? existingPaid : amountFromStripe,
+        );
+        const newBalancePending = roundMoney(
+          Math.max(0, orderTotal - newTotalPaid),
         );
         const isFullyPaid = newBalancePending <= 0;
 
         order.totalPaid = newTotalPaid;
         order.balancePending = newBalancePending;
+        order.stripePaymentIntentId = session.payment_intent;
         order.status = isFullyPaid ? "completed" : "active_plan";
         await order.save({ transaction });
 
@@ -148,21 +156,19 @@ const handleStripeWebhook = async (req, res) => {
           { status: "reserved" },
           { where: { orderId: order.id }, transaction },
         );
-
+        shouldSendDepositEmail = true;
         if (isFullyPaid) {
-          shouldSendEmail = true;
+          shouldSendTicketsEmail = true;
         }
       }
       // -------------------------------------------------------------
       // CASO C: ABONO SUBSECUENTE A ORDEN EXISTENTE (INSTALLMENT_PAYMENT)
       // -------------------------------------------------------------
       else if (paymentType === "INSTALLMENT_PAYMENT") {
-        const amountPaidInOrder = parseFloat(session.amount_total) / 100;
-
         await Payment.create(
           {
             orderId: order.id,
-            amount: amountPaidInOrder,
+            amount: amountFromStripe,
             paymentMethod: "stripe",
             stripeSessionId: session.id,
             stripePaymentIntentId: session.payment_intent,
@@ -171,12 +177,11 @@ const handleStripeWebhook = async (req, res) => {
           { transaction },
         );
 
-        const newTotalPaid =
-          parseFloat(order.totalPaid || 0) + amountPaidInOrder;
-
-        const newBalancePending = Math.max(
-          0,
-          parseFloat(order.totalAmount) - newTotalPaid,
+        const newTotalPaid = roundMoney(
+          roundMoney(order.totalPaid) + amountFromStripe,
+        );
+        const newBalancePending = roundMoney(
+          Math.max(0, orderTotal - newTotalPaid),
         );
         const isFullyPaid = newBalancePending <= 0;
 
@@ -192,12 +197,10 @@ const handleStripeWebhook = async (req, res) => {
 
       // Confirmar transacción en BD
       await transaction.commit();
-      console.log(`✅ Orden ${order.id} procesada correctamente vía Webhook.`);
 
       // 4. DISPARAR ENVÍO DE CORREO (Fuera de la transacción y tras el commit)
-      if (shouldSendEmail) {
+      if (shouldSendTicketsEmail) {
         const tickets = await Ticket.findAll({ where: { orderId: order.id } });
-
         sendTicketsEmail(order, tickets)
           .then(() =>
             console.log(
@@ -207,11 +210,28 @@ const handleStripeWebhook = async (req, res) => {
           .catch((err) =>
             console.error(`❌ Error al enviar correo via Resend:`, err),
           );
+      } else if (shouldSendDepositEmail) {
+        sendDepositConfirmationEmail(order)
+          .then(() =>
+            console.log(
+              `📧 Correo de apartado enviado a ${order.customerEmail}`,
+            ),
+          )
+          .catch((err) =>
+            console.error(
+              `❌ Error al enviar correo de apartado via Resend:`,
+              err,
+            ),
+          );
       }
 
       return res.status(200).json({ received: true });
     } catch (dbError) {
-      await transaction.rollback();
+      try {
+        await transaction.rollback();
+      } catch (rollbackError) {
+        console.error("⚠️ Error al hacer rollback en webhook:", rollbackError);
+      }
       console.error(
         "❌ Error al procesar la orden en la BD desde el Webhook:",
         dbError,

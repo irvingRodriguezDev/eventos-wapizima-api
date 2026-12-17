@@ -2,7 +2,6 @@ require("dotenv").config();
 // process.env.TZ = "America/Mexico_City";
 const express = require("express");
 const http = require("http");
-
 // 1. Importamos sequelize y la carga de todos los modelos desde src/models/index.js
 const { sequelize } = require("./models");
 const routes = require("./routes");

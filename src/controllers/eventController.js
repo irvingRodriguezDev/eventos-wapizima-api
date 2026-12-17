@@ -5,11 +5,14 @@ const {
   EventPaymentPlan,
   EventInstallmentRule,
   TicketType,
+  Ticket,
   sequelize,
+  Order,
 } = require("../models");
 const slugify = require("slugify");
 const getS3Url = require("../helpers/getS3Url");
-const dayjs = require("dayjs");
+const { Op } = require("sequelize");
+const { toCdmxDate, nowCdmxDate } = require("../utils/date");
 /**
  * Crear Evento completo con Portada, Tipos de Boletos y Plan de Pagos
  */
@@ -27,6 +30,7 @@ const createEvent = async (req, res) => {
       hasSeatingMap,
       percentageInitialPayment,
       daysBeforePayment,
+      installmentSurchargePercentage,
     } = req.body;
     // 1. Crear Evento
     const slug = slugify(title, { lower: true, strict: true });
@@ -37,13 +41,14 @@ const createEvent = async (req, res) => {
         description,
         location,
         mapa,
-        startDate,
-        endDate,
+        startDate: toCdmxDate(startDate),
+        endDate: endDate ? toCdmxDate(endDate) : null,
         allowsPaymentPlan: true,
         hasSeatingMap: hasSeatingMap || false,
         status,
         percentageInitialPayment,
         daysBeforePayment,
+        installmentSurchargePercentage,
       },
       { transaction },
     );
@@ -133,7 +138,11 @@ const getAllEventsDrafted = async (req, res) => {
 const getAllEventsPublished = async (req, res) => {
   try {
     const events = await Event.findAll({
-      where: { status: "published", deletedAt: null },
+      where: {
+        status: "published",
+        deletedAt: null,
+        startDate: { [Op.gte]: nowCdmxDate() }, // Usa [Op.gt] si NO quieres incluir los de hoy
+      },
       include: [
         {
           model: EventImage,
@@ -143,11 +152,20 @@ const getAllEventsPublished = async (req, res) => {
         {
           model: TicketType,
           as: "ticketTypes",
-          attributes: ["id", "name", "price", "totalQuantity"],
-          order: [["price", "desc"]],
+          attributes: [
+            "id",
+            "name",
+            "price",
+            "totalQuantity",
+            "availableQuantity",
+          ],
+          where: { availableQuantity: { [Op.gt]: 0 } },
         },
       ],
-      order: [["startDate", "ASC"]],
+      order: [
+        ["startDate", "ASC"],
+        [{ model: TicketType, as: "ticketTypes" }, "price", "DESC"],
+      ],
     });
 
     const formatedEvents = events.map((event) => {
@@ -160,7 +178,7 @@ const getAllEventsPublished = async (req, res) => {
 
         // Formateamos startDate con dayjs (ej. "2026-12-18T00:00:00.000Z" -> formato limpio o ISO deseado)
         startDate: eventData.startDate
-          ? dayjs(eventData.startDate).format("YYYY-MM-DD HH:mm:ss") // O el formato que prefieras
+          ? toCdmxDate(eventData.startDate) // O el formato que prefieras
           : null,
       };
     });
@@ -189,10 +207,17 @@ const getEventBySlug = async (req, res) => {
         {
           model: TicketType,
           as: "ticketTypes",
-          attributes: ["id", "name", "price", "totalQuantity", "color"],
+          attributes: [
+            "id",
+            "name",
+            "price",
+            "totalQuantity",
+            "color",
+            "availableQuantity",
+          ],
+          where: { availableQuantity: { [Op.gt]: 0 } },
         },
       ],
-      // NOTA: El 'order' para modelos asociados debe ir a nivel raíz en Sequelize
       order: [[{ model: TicketType, as: "ticketTypes" }, "price", "DESC"]],
     });
 
@@ -202,13 +227,35 @@ const getEventBySlug = async (req, res) => {
         .json({ success: false, message: "Evento no encontrado" });
     }
 
-    // Convertimos la instancia de Sequelize a objeto plano JSON
     const eventData = event.toJSON();
 
-    // Reemplazamos/generamos el campo 'image' con la URL completa de S3
+    // Consultar asientos ocupados solo si el evento usa mapa
+    let occupiedSeats = [];
+    if (eventData.hasSeatingMap) {
+      const takenTickets = await Ticket.findAll({
+        attributes: ["seatIdentifier"],
+        where: {
+          seatIdentifier: { [Op.ne]: null },
+          status: ["reserved", "paid"],
+        },
+        include: [
+          {
+            model: Order,
+            as: "order", // Ajusta este alias si tu asociación usa otro nombre
+            where: { eventId: eventData.id },
+            attributes: [],
+          },
+        ],
+        raw: true,
+      });
+
+      occupiedSeats = takenTickets.map((t) => t.seatIdentifier);
+    }
+
     const formattedEvent = {
       ...eventData,
       image: eventData.image ? getS3Url(eventData.image.s3key) : null,
+      occupiedSeats,
     };
 
     return res.status(200).json(formattedEvent);
@@ -226,9 +273,8 @@ const updateEventSettings = async (req, res) => {
 
   try {
     const { id } = req.params;
-    const { hasSeatingMap, seatingMapConfig, paymentPlanMilestones } = req.body;
+    const { hasSeatingMap, seatingMapConfig, status = "published" } = req.body;
 
-    // 1. Buscar el evento existente
     const event = await Event.findByPk(id, { transaction });
     if (!event) {
       await transaction.rollback();
@@ -238,74 +284,80 @@ const updateEventSettings = async (req, res) => {
       });
     }
 
-    // Objeto de campos a actualizar en la tabla Events
     const fieldsToUpdate = {};
+    const nextHasSeatingMap =
+      hasSeatingMap !== undefined
+        ? Boolean(hasSeatingMap)
+        : event.hasSeatingMap;
 
     if (hasSeatingMap !== undefined) {
-      fieldsToUpdate.hasSeatingMap = Boolean(hasSeatingMap);
+      fieldsToUpdate.hasSeatingMap = nextHasSeatingMap;
     }
 
-    // 2. Procesar y actualizar el mapa si se envía en el body
+    let rowBlocks = [];
     if (seatingMapConfig !== undefined) {
       fieldsToUpdate.seatingMapConfig = seatingMapConfig;
 
-      // Opcional: Calcular la capacidad total sumando las filas del mapa
       if (seatingMapConfig && Array.isArray(seatingMapConfig.elements)) {
-        const calculatedCapacity = seatingMapConfig.elements
-          .filter((el) => el.type === "row_block")
-          .reduce((sum, el) => sum + (parseInt(el.seatCount, 10) || 0), 0);
-
+        rowBlocks = seatingMapConfig.elements.filter(
+          (el) => el.type === "row_block",
+        );
+        const calculatedCapacity = rowBlocks.reduce(
+          (sum, el) => sum + (parseInt(el.seatCount, 10) || 0),
+          0,
+        );
         fieldsToUpdate.totalCapacity = calculatedCapacity;
       }
+    } else if (
+      event.seatingMapConfig &&
+      Array.isArray(event.seatingMapConfig.elements)
+    ) {
+      rowBlocks = event.seatingMapConfig.elements.filter(
+        (el) => el.type === "row_block",
+      );
     }
 
-    // Aplicar actualización del evento si hay campos modificados
+    if (status !== undefined) {
+      if (status !== "published") {
+        await transaction.rollback();
+        return res.status(400).json({
+          success: false,
+          message:
+            "Estado no válido. Solo se permite publicar como 'published'.",
+        });
+      }
+
+      if (nextHasSeatingMap && rowBlocks.length === 0) {
+        await transaction.rollback();
+        return res.status(400).json({
+          success: false,
+          message:
+            "Debes configurar al menos una fila de asientos antes de publicar el evento.",
+        });
+      }
+
+      fieldsToUpdate.status = "published";
+    }
+
     if (Object.keys(fieldsToUpdate).length > 0) {
       await event.update(fieldsToUpdate, { transaction });
     }
 
-    // 3. Procesar y reemplazar los hitos del Plan de Pagos
-    if (paymentPlanMilestones && Array.isArray(paymentPlanMilestones)) {
-      // Limpiar los hitos previos registrados
-      await EventPaymentPlan.destroy({
-        where: { eventId: id },
-        transaction,
-      });
-
-      // Formatear los nuevos hitos
-      const formattedMilestones = paymentPlanMilestones.map((item, index) => ({
-        eventId: parseInt(id, 10),
-        step: item.step || index + 1,
-        concept: item.concept ? item.concept.trim() : `Hito ${index + 1}`,
-        percentage: parseFloat(item.percentage) || 0,
-        dueDate: item.dueDate || null,
-        note: item.note ? item.note.trim() : null,
-      }));
-
-      // Inserción masiva
-      if (formattedMilestones.length > 0) {
-        await EventPaymentPlan.bulkCreate(formattedMilestones, { transaction });
-      }
-    }
-
-    // 4. Confirmar la transacción
     await transaction.commit();
 
-    // 5. Consultar los datos unificados para devolver al cliente
     const updatedEvent = await Event.findByPk(id, {
-      include: [
-        { model: TicketType, as: "ticketTypes" },
-        { model: EventPaymentPlan, as: "paymentPlan" },
-      ],
+      include: [{ model: TicketType, as: "ticketTypes" }],
     });
 
     return res.status(200).json({
       success: true,
-      message: "Configuración del evento guardada correctamente.",
+      message:
+        fieldsToUpdate.status === "published"
+          ? "Configuración guardada y evento publicado correctamente."
+          : "Configuración del evento guardada correctamente.",
       data: updatedEvent,
     });
   } catch (error) {
-    // Garantizar Rollback en caso de error
     if (transaction && !transaction.finished) {
       await transaction.rollback();
     }

@@ -61,6 +61,15 @@ const Event = sequelize.define(
       allowNull: true,
       defaultValue: 0,
     },
+    installmentSurchargePercentage: {
+      type: DataTypes.INTEGER, // o DataTypes.DECIMAL(5, 2) si en algún momento quieres decimales como 7.5
+      allowNull: false,
+      defaultValue: 0,
+      validate: {
+        min: 0,
+        max: 10,
+      },
+    },
     daysBeforePayment: {
       type: DataTypes.INTEGER,
       allowNull: true,

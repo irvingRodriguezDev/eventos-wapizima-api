@@ -10,7 +10,9 @@ const sequelize = new Sequelize(
     dialect: "mysql",
     logging: false,
     timezone: "-06:00",
-
+    dialectOptions: {
+      dateStrings: false,
+    },
     pool: {
       max: 15,
       min: 2,

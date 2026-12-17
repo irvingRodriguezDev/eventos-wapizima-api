@@ -1,6 +1,6 @@
+const dayjs = require("dayjs");
 const { Coupon, Event, Order } = require("../models");
 const { Op } = require("sequelize");
-
 // ==========================================
 // 1. PÚBLICO: Validar Cupón en el Checkout
 // ==========================================
@@ -178,6 +178,8 @@ exports.createCoupon = async (req, res) => {
 // ==========================================
 exports.getAllCoupons = async (req, res) => {
   try {
+    const dateNow = dayjs().locale("es").format("YYYY-MM-DD");
+
     const coupons = await Coupon.findAll({
       include: [
         {
@@ -186,6 +188,7 @@ exports.getAllCoupons = async (req, res) => {
           attributes: ["id", "title"],
         },
       ],
+      where: { validUntil: { [Op.gte]: dateNow } },
       order: [["createdAt", "DESC"]],
     });
 

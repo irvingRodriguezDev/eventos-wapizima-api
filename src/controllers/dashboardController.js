@@ -47,7 +47,7 @@ const getDashboardMetrics = async (req, res) => {
 const getLatestOrders = async (req, res) => {
   try {
     const orders = await Order.findAll({
-      limit: 10,
+      limit: 5,
       order: [["createdAt", "DESC"]],
       include: [
         {

@@ -34,7 +34,15 @@ exports.createOrder = async (req, res) => {
       });
     }
 
-    // 2. Validar Tipo de Boleto y Stock (¡Obtenemos el precio real de la BD!)
+    if (paymentType === "PLAN" && !event.allowsPaymentPlan) {
+      await transaction.rollback();
+      return res.status(400).json({
+        success: false,
+        message: "Este evento no cuenta con modalidad de plan de pagos.",
+      });
+    }
+
+    // 2. Validar Tipo de Boleto y Stock (Precio real desde BD)
     const ticketType = await TicketType.findByPk(ticketTypeId, { transaction });
     if (!ticketType) {
       await transaction.rollback();
@@ -44,8 +52,23 @@ exports.createOrder = async (req, res) => {
       });
     }
 
-    const requestedQuantity =
-      selectedSeats.length > 0 ? selectedSeats.length : parseInt(quantity, 10);
+    const useSeatingMap =
+      Boolean(event.hasSeatingMap) &&
+      Array.isArray(selectedSeats) &&
+      selectedSeats.length > 0;
+
+    const requestedQuantity = useSeatingMap
+      ? selectedSeats.length
+      : parseInt(quantity, 10);
+
+    if (!requestedQuantity || requestedQuantity < 1) {
+      await transaction.rollback();
+      return res.status(400).json({
+        success: false,
+        message: "La cantidad de boletos debe ser mayor a cero.",
+      });
+    }
+
     if (ticketType.availableQuantity < requestedQuantity) {
       await transaction.rollback();
       return res.status(400).json({
@@ -54,14 +77,79 @@ exports.createOrder = async (req, res) => {
       });
     }
 
-    // 3. 🔒 CÁLCULO SEGURO EN EL BACKEND (Adiós a los montos del frontend)
-    const unitPrice = parseFloat(ticketType.price);
-    const rawSubtotal = unitPrice * requestedQuantity;
+    // 3. Normalizar y validar disponibilidad de asientos si el evento usa mapa
+    let normalizedSeats = [];
+    if (useSeatingMap) {
+      normalizedSeats = selectedSeats.map((seat) => {
+        if (typeof seat === "string") {
+          const parts = seat.split("-");
+          const parsedSeatNum = parseInt(parts[parts.length - 1], 10);
+          return {
+            seatIdentifier: seat,
+            seatNumber: Number.isNaN(parsedSeatNum) ? seat : parsedSeatNum,
+          };
+        }
+
+        const rowLabel = seat.rowLabel ?? "";
+        const seatNumber = seat.seatNumber;
+        const seatIdentifier =
+          seat.seatIdentifier ||
+          seat.seatKey ||
+          (rowLabel && seatNumber !== undefined
+            ? `${rowLabel}-${seatNumber}`
+            : String(seatNumber));
+
+        return {
+          seatIdentifier,
+          seatNumber,
+        };
+      });
+
+      const identifiers = normalizedSeats.map((s) => s.seatIdentifier);
+      const uniqueIdentifiers = new Set(identifiers);
+
+      if (uniqueIdentifiers.size !== identifiers.length) {
+        await transaction.rollback();
+        return res.status(400).json({
+          success: false,
+          message: "Se enviaron asientos duplicados en la misma selección.",
+        });
+      }
+
+      const alreadyTaken = await Ticket.findAll({
+        where: {
+          seatIdentifier: Array.from(uniqueIdentifiers),
+          status: ["reserved", "paid"],
+        },
+        include: [
+          {
+            model: Order,
+            as: "order", // Ajusta este alias si tu asociación usa otro nombre
+            where: { eventId },
+            attributes: [],
+          },
+        ],
+        transaction,
+      });
+
+      if (alreadyTaken.length > 0) {
+        const takenSeats = alreadyTaken.map((t) => t.seatIdentifier).join(", ");
+        await transaction.rollback();
+        return res.status(409).json({
+          success: false,
+          message: `Los siguientes asientos ya no están disponibles: ${takenSeats}`,
+        });
+      }
+    }
+
+    // 4. CÁLCULO SEGURO EN EL BACKEND
+    const unitPrice = Number(ticketType.price);
+    const rawSubtotal = Number((unitPrice * requestedQuantity).toFixed(2));
 
     let discountAmount = 0;
     let appliedCouponId = null;
 
-    // 4. Validar Cupón si fue enviado (Solo aplica si paymentType === 'FULL')
+    // 5. Validar Cupón si fue enviado (Solo aplica si paymentType === 'FULL')
     if (couponId && paymentType === "FULL") {
       const coupon = await Coupon.findOne({
         where: { id: couponId, isActive: true },
@@ -78,11 +166,11 @@ exports.createOrder = async (req, res) => {
         const matchesEvent =
           !coupon.eventId || Number(coupon.eventId) === Number(eventId);
         const meetsMinPurchase =
-          rawSubtotal >= parseFloat(coupon.minPurchaseAmount || 0);
+          rawSubtotal >= Number(coupon.minPurchaseAmount || 0);
 
         if (isValidDates && hasUses && matchesEvent && meetsMinPurchase) {
           appliedCouponId = coupon.id;
-          const couponValue = parseFloat(coupon.discountValue);
+          const couponValue = Number(coupon.discountValue);
 
           if (coupon.discountType === "FIXED") {
             discountAmount = Math.min(rawSubtotal, couponValue);
@@ -90,37 +178,61 @@ exports.createOrder = async (req, res) => {
             discountAmount = (rawSubtotal * couponValue) / 100;
           }
 
+          discountAmount = Number(discountAmount.toFixed(2));
+
           // Incrementar uso del cupón de manera atómica
           await coupon.increment("currentUses", { by: 1, transaction });
         }
       }
     }
 
-    // 5. Cálculos Oficiales de Totales y Saldos
-    const totalAmountCalculated = Math.max(0, rawSubtotal - discountAmount);
-
+    // 6. Cálculos Oficiales de Totales, Ajuste de Plan y Saldos
+    let surchargeAmount = 0;
+    let subtotalForOrder = rawSubtotal;
+    let totalAmountCalculated = 0;
     let totalPaidCalculated = 0;
     let balancePendingCalculated = 0;
 
     if (paymentType === "FULL") {
+      totalAmountCalculated = Number(
+        Math.max(0, rawSubtotal - discountAmount).toFixed(2),
+      );
       totalPaidCalculated = totalAmountCalculated;
       balancePendingCalculated = 0;
     } else if (paymentType === "PLAN") {
-      const depositPercentage = event.percentageInitialPayment
-        ? parseFloat(event.percentageInitialPayment)
-        : 40; // 40% por defecto o lo que tenga configurado el evento
-      totalPaidCalculated = (totalAmountCalculated * depositPercentage) / 100;
-      balancePendingCalculated = totalAmountCalculated - totalPaidCalculated;
+      const rawSurchargePct = Number(event.installmentSurchargePercentage) || 0;
+      const clampedSurchargePct = Math.min(10, Math.max(0, rawSurchargePct));
+
+      surchargeAmount = Number(
+        (rawSubtotal * (clampedSurchargePct / 100)).toFixed(2),
+      );
+      subtotalForOrder = Number((rawSubtotal + surchargeAmount).toFixed(2));
+      totalAmountCalculated = subtotalForOrder;
+
+      const depositPercentage =
+        event.percentageInitialPayment !== null &&
+        event.percentageInitialPayment !== undefined
+          ? Number(event.percentageInitialPayment)
+          : 40;
+
+      totalPaidCalculated = Number(
+        ((totalAmountCalculated * depositPercentage) / 100).toFixed(2),
+      );
+      balancePendingCalculated = Number(
+        Math.max(0, totalAmountCalculated - totalPaidCalculated).toFixed(2),
+      );
     }
+
     const generateOrderNumber = () => {
       const prefix = "WAP";
       const randomPart = Math.random()
         .toString(36)
         .substring(2, 8)
         .toUpperCase();
-      const datePart = new Date().toISOString().slice(2, 10).replace(/-/g, ""); // AAMMDD
+      const datePart = new Date().toISOString().slice(2, 10).replace(/-/g, "");
       return `${prefix}-${datePart}-${randomPart}`;
     };
+
     let orderNumber;
     let isUnique = false;
 
@@ -131,33 +243,34 @@ exports.createOrder = async (req, res) => {
         transaction,
       });
       if (!existingOrder) {
-        isUnique = true; // Salimos del bucle cuando garantizamos que es único
+        isUnique = true;
       }
     }
 
-    // 6. Crear Registro de Orden con los datos calculados por el servidor
+    // 7. Crear Registro de Orden con los datos calculados por el servidor
     const newOrder = await Order.create(
       {
         eventId,
         ticketTypeId,
         couponId: appliedCouponId,
         quantity: requestedQuantity,
-        orderNumber: orderNumber,
+        orderNumber,
         unitPrice,
-        subtotal: parseFloat(rawSubtotal.toFixed(2)),
-        discountAmount: parseFloat(discountAmount.toFixed(2)),
-        totalAmount: parseFloat(totalAmountCalculated.toFixed(2)),
-        totalPaid: parseFloat(totalPaidCalculated.toFixed(2)),
-        balancePending: parseFloat(balancePendingCalculated.toFixed(2)),
+        subtotal: subtotalForOrder,
+        discountAmount,
+        totalAmount: totalAmountCalculated,
+        totalPaid: totalPaidCalculated,
+        balancePending: balancePendingCalculated,
         paymentType,
         status: "pending_payment",
         customerName: customerDetails?.name,
         customerEmail: customerDetails?.email,
         customerUsername: customerDetails?.username,
-        userId: userId,
+        userId,
       },
       { transaction },
     );
+
     const generateTicketCode = () => {
       const randomStr = Math.random()
         .toString(36)
@@ -166,15 +279,17 @@ exports.createOrder = async (req, res) => {
       const timestamp = Date.now().toString(36).toUpperCase();
       return `TKT-${timestamp}-${randomStr}`;
     };
-    // 7. Generar los Registros de Tickets Individuales / Asientos
+
+    // 8. Generar Registros de Tickets Individuales / Asientos
     const ticketsToCreate = [];
-    if (selectedSeats.length > 0) {
-      selectedSeats.forEach((seat) => {
+    if (useSeatingMap) {
+      normalizedSeats.forEach((seat) => {
         ticketsToCreate.push({
           orderId: newOrder.id,
           ticketTypeId,
           ticketCode: generateTicketCode(),
-          seatNumber: seat.seatNumber || seat,
+          seatNumber: seat.seatNumber,
+          seatIdentifier: seat.seatIdentifier,
           status: "reserved",
         });
       });
@@ -191,20 +306,20 @@ exports.createOrder = async (req, res) => {
 
     await Ticket.bulkCreate(ticketsToCreate, { transaction });
 
-    // 8. Actualizar Stock de Boletos
+    // 9. Actualizar Stock de Boletos
     await ticketType.decrement("availableQuantity", {
       by: requestedQuantity,
       transaction,
     });
 
-    // 9. Integración con Stripe Checkout (Usando el monto oficial calculado)
+    // 10. Integración con Stripe Checkout (Usando el monto oficial calculado)
     const amountToChargeInCents = Math.round(newOrder.totalPaid * 100);
     const idempotencyKey = `order_${newOrder.id}_${Date.now()}`;
+
     const session = await stripe.checkout.sessions.create(
       {
-        // payment_method_types: ["card", "oxxo"],
         mode: "payment",
-        customer_email: customerDetails.email,
+        customer_email: customerDetails?.email,
         line_items: [
           {
             price_data: {
@@ -213,7 +328,7 @@ exports.createOrder = async (req, res) => {
                 name: `Boleto ${ticketType.name} - ${event.title}`,
                 description:
                   paymentType === "PLAN"
-                    ? "Enganche / Primer Pago"
+                    ? "Enganche / Apartado de Lugar"
                     : "Pago de Contado",
               },
               unit_amount: amountToChargeInCents,
@@ -223,32 +338,35 @@ exports.createOrder = async (req, res) => {
         ],
         metadata: {
           orderId: newOrder.id,
-          eventId: eventId,
-          paymentType: paymentType,
-          userId: userId,
+          eventId,
+          paymentType,
+          userId,
         },
         success_url: `${process.env.FRONTEND_URL}/payment-success?session_id={CHECKOUT_SESSION_ID}&type=${paymentType}`,
         cancel_url: `${process.env.FRONTEND_URL}/payment-cancel`,
       },
       {
-        idempotencyKey: idempotencyKey,
+        idempotencyKey,
       },
     );
 
     newOrder.stripeSessionId = session.id;
     await newOrder.save({ transaction });
 
-    // Confirmar transacción en la BD
     await transaction.commit();
 
     return res.status(201).json({
       success: true,
       message: "Orden y reserva registradas correctamente.",
-      checkoutUrl: session.url, // Corregido typo anterior ('chekcoutUrl' -> 'checkoutUrl')
+      checkoutUrl: session.url,
       orderId: newOrder.id,
     });
   } catch (error) {
-    await transaction.rollback();
+    try {
+      await transaction.rollback();
+    } catch (rollbackError) {
+      console.error("Error al revertir transacción:", rollbackError);
+    }
     console.error("Error al crear la orden de compra:", error);
     return res.status(500).json({
       success: false,
